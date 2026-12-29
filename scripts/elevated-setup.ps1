@@ -22,6 +22,9 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 
+& $exe validate --config $cfg
+if ($LASTEXITCODE -ne 0) { exit 1 }
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
@@ -41,19 +44,23 @@ Write-Host "============================================================" -Foreg
 
 if (-not $SkipLegacyCleanup) {
     Write-Host "`n>>> [1/4] 清理旧 OTi 互拷线残留进程与自启..." -ForegroundColor Yellow
-    & $exe cleanup-legacy
+    & $exe cleanup-legacy --config $cfg
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 } else {
     Write-Host "`n>>> [1/4] 已跳过旧互拷线清理 (-SkipLegacyCleanup)" -ForegroundColor DarkGray
 }
 
 Write-Host "`n>>> [2/4] 执行系统与局域网底座加固..." -ForegroundColor Yellow
 & $exe harden --config $cfg
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "`n>>> [3/4] 注册登录静默自启唤醒守护..." -ForegroundColor Yellow
 & $exe install-autostart --config $cfg
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "`n>>> [4/4] 运行最终 8 维体检..." -ForegroundColor Yellow
 & $exe doctor --config $cfg
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 
 Write-Host "`n全部操作完成！按回车键关闭窗口..." -ForegroundColor Green
 Read-Host | Out-Null

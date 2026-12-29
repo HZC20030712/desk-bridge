@@ -1,4 +1,6 @@
-# 笔记本端 3 分钟极速部署清单
+# 笔记本端部署清单（待实机验收）
+
+稳定性观察期仅供主机负责人规划。笔记本 Agent 只汇报文字，不执行本文步骤。
 
 本清单用于在 Windows 笔记本上快速接入 `desk-bridge` 双机协同体系，与主机（如 `HZC`）实现无感跨屏、双向剪贴板与唤醒自愈。
 
@@ -37,6 +39,8 @@ winget install --id LocalSend.LocalSend -e
    ```
 3. 以**管理员身份**运行：
    ```powershell
+   .\desk-bridge.exe validate
+   # 校验失败时停止，先修正配置。
    # 如果笔记本之前也装过互拷线软件，先清理旧钩子：
    .\desk-bridge.exe cleanup-legacy
 

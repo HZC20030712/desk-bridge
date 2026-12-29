@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::heal::{
-    ServiceState, heal_mwb, probe_peer_icmp, probe_tcp_port, query_mwb_service_state,
+    ServiceState, probe_peer_icmp, probe_tcp_port, query_mwb_service_state, start_stopped_mwb,
 };
 use crate::logger::{log, log_file_path};
 use crate::win32::{PowerEvent, is_elevated, spawn_power_listener};
@@ -24,54 +24,40 @@ pub enum HealthAction {
 
 /// Pure state transition logic (unit-testable without OS side effects).
 pub fn evaluate_transition(
-    prev: LinkState,
-    svc_running: bool,
+    svc_state: &ServiceState,
     peer_icmp: bool,
     peer_tcp: bool,
-    just_woke: bool,
     auto_heal: bool,
     in_cooldown: bool,
 ) -> (LinkState, HealthAction) {
-    // Healthy case: local service running & peer MWB port accepting connections
-    if svc_running && peer_tcp {
-        return (LinkState::Online, HealthAction::None);
+    match svc_state {
+        ServiceState::Running => {
+            // Healthy case: local service running & peer MWB port accepting connections
+            if peer_tcp {
+                (LinkState::Online, HealthAction::None)
+            } else if !peer_icmp {
+                // Peer host is offline on LAN (laptop shut down or away from home): NEVER spam restarts!
+                (LinkState::PeerOffline, HealthAction::None)
+            } else {
+                // Peer host IS online on LAN, but remote MWB TCP port is NOT reachable.
+                // Local service is running normally; never restart it for a remote-only port issue.
+                (LinkState::Degraded, HealthAction::None)
+            }
+        }
+        ServiceState::Stopped => {
+            // Local service stopped/crashed — always degraded; only this state allows auto-heal.
+            let action = if auto_heal && !in_cooldown {
+                HealthAction::Heal("本地无界鼠标服务未运行")
+            } else {
+                HealthAction::None
+            };
+            (LinkState::Degraded, action)
+        }
+        ServiceState::NotInstalled | ServiceState::Other(_) => {
+            // Service is not installed or in an unknown/transitional state — never auto-restart.
+            (LinkState::Degraded, HealthAction::None)
+        }
     }
-
-    // Local service stopped/crashed — always degraded regardless of peer
-    if !svc_running {
-        let action = if auto_heal && !in_cooldown {
-            HealthAction::Heal("本地无界鼠标服务未运行")
-        } else {
-            HealthAction::None
-        };
-        return (LinkState::Degraded, action);
-    }
-
-    // Peer host is offline on LAN (laptop shut down or away from home): NEVER spam restarts!
-    if !peer_icmp {
-        return (LinkState::PeerOffline, HealthAction::None);
-    }
-
-    // Peer host IS online on LAN (ping succeeds), but MWB TCP port is NOT reachable
-    if just_woke {
-        let action = if auto_heal && !in_cooldown {
-            HealthAction::Heal("系统休眠唤醒后对端在网但 MWB 端口未恢复")
-        } else {
-            HealthAction::None
-        };
-        return (LinkState::Degraded, action);
-    }
-
-    if prev == LinkState::PeerOffline || prev == LinkState::Online || prev == LinkState::Init {
-        let action = if auto_heal && !in_cooldown {
-            HealthAction::Heal("对端主机在网但 MWB 端口无响应")
-        } else {
-            HealthAction::None
-        };
-        return (LinkState::Degraded, action);
-    }
-
-    (LinkState::Degraded, HealthAction::None)
 }
 
 pub fn run_watch(cfg: &Config, verbose: bool) -> Result<(), String> {
@@ -84,7 +70,11 @@ pub fn run_watch(cfg: &Config, verbose: bool) -> Result<(), String> {
             cfg.peer.hostname,
             cfg.peer.ip,
             cfg.peer.mwb_port,
-            if is_elevated() { "管理员" } else { "普通用户" },
+            if is_elevated() {
+                "管理员"
+            } else {
+                "普通用户"
+            },
             log_file_path().display()
         ),
         verbose,
@@ -93,7 +83,7 @@ pub fn run_watch(cfg: &Config, verbose: bool) -> Result<(), String> {
     if cfg.watch.auto_heal && !is_elevated() {
         log(
             "WARN",
-            "当前为普通用户权限，watch 可正常监测状态并写日志，但自动重启 SYSTEM 服务需要管理员权限（建议用 install-autostart 注册）。",
+            "当前为普通用户权限，watch 可正常监测状态并写日志，但自动启动已停止的 SYSTEM 服务需要管理员权限（建议用 install-autostart 注册）。",
             verbose,
         );
     }
@@ -105,6 +95,7 @@ pub fn run_watch(cfg: &Config, verbose: bool) -> Result<(), String> {
 
     let mut state = LinkState::Init;
     let mut last_heal: Option<Instant> = None;
+    let mut power_listener_warned = false;
 
     // Immediate startup evaluation
     run_probe_cycle(cfg, &mut state, &mut last_heal, cooldown, false, verbose);
@@ -112,7 +103,11 @@ pub fn run_watch(cfg: &Config, verbose: bool) -> Result<(), String> {
     loop {
         match power_rx.recv_timeout(probe_interval) {
             Ok(PowerEvent::Suspend) => {
-                log("POWER", "检测到系统即将进入睡眠/休眠 (PBT_APMSUSPEND)", verbose);
+                log(
+                    "POWER",
+                    "检测到系统即将进入睡眠/休眠 (PBT_APMSUSPEND)",
+                    verbose,
+                );
             }
             Ok(PowerEvent::ResumeAutomatic | PowerEvent::ResumeSuspend) => {
                 log(
@@ -130,7 +125,14 @@ pub fn run_watch(cfg: &Config, verbose: bool) -> Result<(), String> {
                 run_probe_cycle(cfg, &mut state, &mut last_heal, cooldown, false, verbose);
             }
             Err(RecvTimeoutError::Disconnected) => {
-                log("WARN", "Win32 电源事件监听线程意外退出，继续以周期模式运行。", verbose);
+                if !power_listener_warned {
+                    log(
+                        "WARN",
+                        "Win32 电源事件监听线程已退出，已降级为周期轮询模式继续守护。",
+                        verbose,
+                    );
+                    power_listener_warned = true;
+                }
                 std::thread::sleep(probe_interval);
                 run_probe_cycle(cfg, &mut state, &mut last_heal, cooldown, false, verbose);
             }
@@ -147,7 +149,6 @@ fn run_probe_cycle(
     verbose: bool,
 ) {
     let svc_state = query_mwb_service_state();
-    let svc_running = svc_state == ServiceState::Running;
     let peer_tcp = probe_tcp_port(&cfg.peer.ip, cfg.peer.mwb_port, cfg.watch.tcp_timeout_ms);
     let peer_icmp = if peer_tcp {
         true
@@ -155,16 +156,12 @@ fn run_probe_cycle(
         probe_peer_icmp(&cfg.peer.ip)
     };
 
-    let in_cooldown = last_heal
-        .map(|t| t.elapsed() < cooldown)
-        .unwrap_or(false);
+    let in_cooldown = last_heal.map(|t| t.elapsed() < cooldown).unwrap_or(false);
 
     let (next_state, action) = evaluate_transition(
-        *state,
-        svc_running,
+        &svc_state,
         peer_icmp,
         peer_tcp,
-        just_woke,
         cfg.watch.auto_heal,
         in_cooldown,
     );
@@ -184,7 +181,7 @@ fn run_probe_cycle(
     if let HealthAction::Heal(reason) = action {
         log("HEAL", &format!("触发自愈原因: {reason}"), verbose);
         *last_heal = Some(Instant::now());
-        if let Err(err) = heal_mwb(cfg, verbose) {
+        if let Err(err) = start_stopped_mwb(cfg, verbose) {
             log("ERROR", &format!("自愈执行未完成: {err}"), verbose);
         }
     }
@@ -195,34 +192,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_healthy_transition_to_online() {
+        let (next, action) = evaluate_transition(&ServiceState::Running, true, true, true, false);
+        assert_eq!(next, LinkState::Online);
+        assert_eq!(action, HealthAction::None);
+    }
+
+    #[test]
     fn test_never_heals_when_peer_offline_and_local_service_healthy() {
-        let (next, action) =
-            evaluate_transition(LinkState::Online, true, false, false, false, true, false);
+        let (next, action) = evaluate_transition(&ServiceState::Running, false, false, true, false);
         assert_eq!(next, LinkState::PeerOffline);
         assert_eq!(action, HealthAction::None);
     }
 
     #[test]
-    fn test_heals_on_wake_when_peer_online_but_mwb_port_down() {
-        let (next, action) =
-            evaluate_transition(LinkState::Online, true, true, false, true, true, false);
-        assert_eq!(next, LinkState::Degraded);
-        assert!(matches!(action, HealthAction::Heal(_)));
-    }
-
-    #[test]
-    fn test_respects_cooldown() {
-        let (next, action) =
-            evaluate_transition(LinkState::Online, true, true, false, true, true, true);
+    fn test_never_heals_when_only_remote_port_down() {
+        let (next, action) = evaluate_transition(&ServiceState::Running, true, false, true, false);
         assert_eq!(next, LinkState::Degraded);
         assert_eq!(action, HealthAction::None);
     }
 
     #[test]
-    fn test_healthy_transition_to_online() {
-        let (next, action) =
-            evaluate_transition(LinkState::Degraded, true, true, true, false, true, false);
-        assert_eq!(next, LinkState::Online);
+    fn test_heals_when_local_service_stopped() {
+        let (next, action) = evaluate_transition(&ServiceState::Stopped, true, false, true, false);
+        assert_eq!(next, LinkState::Degraded);
+        assert_eq!(action, HealthAction::Heal("本地无界鼠标服务未运行"));
+
+        let (next_offline, action_offline) =
+            evaluate_transition(&ServiceState::Stopped, false, false, true, false);
+        assert_eq!(next_offline, LinkState::Degraded);
+        assert_eq!(action_offline, HealthAction::Heal("本地无界鼠标服务未运行"));
+    }
+
+    #[test]
+    fn test_respects_cooldown_when_local_service_stopped() {
+        let (next, action) = evaluate_transition(&ServiceState::Stopped, true, false, true, true);
+        assert_eq!(next, LinkState::Degraded);
         assert_eq!(action, HealthAction::None);
+    }
+
+    #[test]
+    fn test_respects_auto_heal_disabled_when_local_service_stopped() {
+        let (next, action) = evaluate_transition(&ServiceState::Stopped, true, false, false, false);
+        assert_eq!(next, LinkState::Degraded);
+        assert_eq!(action, HealthAction::None);
+    }
+
+    #[test]
+    fn test_never_heals_when_service_not_installed() {
+        let (next, action) =
+            evaluate_transition(&ServiceState::NotInstalled, true, false, true, false);
+        assert_eq!(next, LinkState::Degraded);
+        assert_eq!(action, HealthAction::None);
+
+        let (next_tcp_up, action_tcp_up) =
+            evaluate_transition(&ServiceState::NotInstalled, true, true, true, false);
+        assert_eq!(next_tcp_up, LinkState::Degraded);
+        assert_eq!(action_tcp_up, HealthAction::None);
+    }
+
+    #[test]
+    fn test_never_heals_when_service_state_other() {
+        let (next, action) = evaluate_transition(
+            &ServiceState::Other("StartPending".to_string()),
+            true,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(next, LinkState::Degraded);
+        assert_eq!(action, HealthAction::None);
+
+        let (next_unknown, action_unknown) = evaluate_transition(
+            &ServiceState::Other("Unknown".to_string()),
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(next_unknown, LinkState::Degraded);
+        assert_eq!(action_unknown, HealthAction::None);
     }
 }

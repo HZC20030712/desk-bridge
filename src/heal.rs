@@ -17,7 +17,7 @@ pub enum ServiceState {
 
 pub fn query_mwb_service_state() -> ServiceState {
     let script = format!(
-        "$s = Get-Service -Name '{}' -ErrorAction SilentlyContinue; if ($null -eq $s) {{ 'NOT_INSTALLED' }} else {{ $s.Status.ToString() }}",
+        "$s = Get-Service -Name '{}' -ErrorAction SilentlyContinue -ErrorVariable queryError; if ($queryError -and $queryError[0].CategoryInfo.Category -ne 'ObjectNotFound') {{ 'UNKNOWN'; return }}; if ($null -eq $s) {{ 'NOT_INSTALLED' }} else {{ $s.Status.ToString() }}",
         MWB_SERVICE_NAME
     );
     match run_powershell(&script) {
@@ -53,11 +53,23 @@ pub fn probe_peer_icmp(ip: &str) -> bool {
     }
 }
 
-/// Execute atomic recovery of PowerToys Mouse Without Borders Service & helper.
+/// Manual recovery may restart the service. The watchdog may only start it.
 pub fn heal_mwb(cfg: &Config, echo: bool) -> Result<(), String> {
+    recover_mwb(cfg, echo, true)
+}
+
+pub fn start_stopped_mwb(cfg: &Config, echo: bool) -> Result<(), String> {
+    recover_mwb(cfg, echo, false)
+}
+
+fn recover_mwb(cfg: &Config, echo: bool, manual: bool) -> Result<(), String> {
     log("HEAL", "开始执行无界鼠标自愈管线...", echo);
 
     let state = query_mwb_service_state();
+    if !manual && state != ServiceState::Stopped {
+        log("HEAL", "服务状态已变化，跳过自动恢复", echo);
+        return Ok(());
+    }
     match state {
         ServiceState::NotInstalled => {
             let msg = format!(
@@ -75,14 +87,15 @@ pub fn heal_mwb(cfg: &Config, echo: bool) -> Result<(), String> {
         }
     }
 
-    // Smooth restart of PowerToys.MouseWithoutBordersService without flashing console windows
-    let script = format!(
-        "Restart-Service -Name '{}' -Force -ErrorAction Stop",
-        MWB_SERVICE_NAME
-    );
+    let command = if manual {
+        "Restart-Service -Force"
+    } else {
+        "Start-Service"
+    };
+    let script = format!("{command} -Name '{}' -ErrorAction Stop", MWB_SERVICE_NAME);
     let (ok, _, stderr) = run_powershell(&script)?;
     if !ok {
-        let msg = format!("重启服务 `{MWB_SERVICE_NAME}` 失败: {stderr}");
+        let msg = format!("恢复服务 `{MWB_SERVICE_NAME}` 失败: {stderr}");
         log("ERROR", &msg, echo);
         return Err(msg);
     }
@@ -94,10 +107,13 @@ pub fn heal_mwb(cfg: &Config, echo: bool) -> Result<(), String> {
     log(
         "HEAL",
         &format!(
-            "服务重启完成 (当前状态: {:?}, 对端 {}:{} 连通: {})",
+            "服务操作完成 (当前状态: {:?}, 对端 {}:{} 连通: {})",
             post_state, cfg.peer.ip, cfg.peer.mwb_port, tcp_ok
         ),
         echo,
     );
+    if post_state != ServiceState::Running {
+        return Err(format!("服务未恢复运行: {post_state:?}"));
+    }
     Ok(())
 }

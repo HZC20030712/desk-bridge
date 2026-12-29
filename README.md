@@ -37,9 +37,9 @@ flowchart TB
         CLI["CLI 工具箱<br/>doctor / harden / heal / cleanup-legacy"]
         PowerHook["Win32 消息窗口 (HWND_MESSAGE)<br/>实时监听 WM_POWERBROADCAST 睡眠/唤醒"]
         StateMachine["智能健康状态机<br/>Online / PeerOffline / Degraded / Cooldown"]
-        Healer["无感自愈执行器 (CREATE_NO_WINDOW)<br/>重启 MWB Service / 刷新状态"]
+        Healer["无感自愈执行器 (CREATE_NO_WINDOW)<br/>启动已停止的 MWB Service"]
         PowerHook -->|"唤醒事件 + 延迟缓冲"| StateMachine
-        StateMachine -->|"仅在 Peer 在线且端口异常时触发"| Healer
+        StateMachine -->|"仅本机服务确认停止且允许恢复时触发"| Healer
     end
 
     subgraph Host["主机 (Windows · 静态 IP)"]
@@ -57,9 +57,11 @@ flowchart TB
     H_Data <-->|"大文件 / 文件夹满速传输<br/>与键鼠控制面完全隔离"| L_Data
 ```
 
+watch 对消息窗口显式注册睡眠和恢复通知。唤醒后延迟探测，监听失效时继续周期检查。仅远端端口异常、服务未安装或状态未知时不重启本机服务。手动 heal 才会尝试重启。实际休眠唤醒和跨屏体验待双机验收。
+
 ### 核心状态机设计（杜绝“对端关机时反复重启”）
 
-很多简陋的看门狗脚本在笔记本带出门关机时，会因为连不上对端而无限重启本机服务，反而制造卡顿。`desk-bridge watch` 采用 **双信号区分状态机**：
+很多简陋的看门狗脚本在笔记本带出门关机时，会因为连不上对端而无限重启本机服务，反而制造卡顿。`desk-bridge watch` 采用 **本机服务与对端探测分开判断的状态机**：
 
 ```mermaid
 stateDiagram-v2
@@ -73,8 +75,8 @@ stateDiagram-v2
     PeerOffline --> Degraded: 检测到对端主机重新上线但 MWB 端口未通
     PeerOffline --> Online: 对端上线且端口直接连通
 
-    Degraded --> Healing: 未处于冷却期 & auto_heal=true
-    Healing --> Cooldown: 执行服务平滑重启与进程恢复
+    Degraded --> Healing: 仅本机服务已停止且冷却结束并开启自动恢复
+    Healing --> Cooldown: 尝试启动本机服务并复检
     Cooldown --> Online: 探测恢复连通
     Cooldown --> PeerOffline: 对端已离线
 ```
@@ -84,7 +86,7 @@ stateDiagram-v2
 ## 四、目录结构
 
 ```text
-E:\desk-bridge\
+E:\AsOne\desk-bridge\
 ├── Cargo.toml                  # 零外部依赖配置，LTO + strip 极致体积优化
 ├── desk-bridge.example.toml    # 双机静态 IP 与守护参数配置模板
 ├── README.md                   # 本文档（整体架构与操作手册）
@@ -105,6 +107,10 @@ E:\desk-bridge\
 ---
 
 ## 五、功能命令一览
+
+先运行 `desk-bridge validate`。除初始化、卸载自启和清理预演外，命令需要能通过校验的配置。两个节点都必须给出不同的 hostname 和 IPv4 地址，并显式填写 watch.auto_heal。配置无效时返回非零退出码，不再采用内置示例继续操作。
+
+doctor 对配置中的本机 IP 查找网络类别，检查 ActiveStore 中 DeskBridge-MWB-TCP 的启用状态、方向、动作、类别、协议及两个本地端口。结果仅指该专用规则，不能证明其他策略、第三方防火墙或对端允许连接。harden 的规则限定 Private/Domain，不会覆盖 Public。
 
 | 命令 | 权限要求 | 说明 |
 | :--- | :--- | :--- |
@@ -136,11 +142,11 @@ E:\desk-bridge\
 
 ### 1. 本地编译（零外部依赖，秒级完成）
 ```powershell
-cd E:\desk-bridge
+cd E:\AsOne\desk-bridge
 cargo test
 cargo build --release
 ```
-编译产物位于 `E:\desk-bridge\target\release\desk-bridge.exe`（单文件，可直接拷贝至笔记本运行）。
+编译产物位于 `E:\AsOne\desk-bridge\target\release\desk-bridge.exe`（单文件，可直接拷贝至笔记本运行）。
 
 ### 2. 主机端一键落地
 ```powershell
@@ -166,3 +172,9 @@ winget install --id LocalSend.LocalSend -e
 ## 八、Plan B 备选说明
 
 若未来笔记本更换为 **macOS / Linux**，或完全不需要“直接 `Ctrl+C/V` 传文件”而追求更极致的跨平台 C/S 架构，可将 KVM 内核替换为开源的 **[Deskflow](https://github.com/deskflow/deskflow)**（端口 `TCP 24800`），`desk-bridge` 的静态 IP、网络体检与唤醒自愈架构同样适用。
+
+## 只读状态
+
+运行 `desk-bridge snapshot` 输出本机 MWB 服务检测结果和对端 TCP 探测结果。不会启动服务或执行自愈。端口探测最长 3 秒。not_detected 指未检测到指定服务名，unknown 表示状态不确定。实际跨屏与剪贴板体验需要单独验证。
+
+processRunning 字段显示桌面进程探测结果，和 service 独立。普通桌面模式无需安装系统服务。修改 IP 映射时脚本使用无 BOM UTF-8 写回。

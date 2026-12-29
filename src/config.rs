@@ -94,38 +94,39 @@ impl Config {
         Self::parse_toml(&raw)
     }
 
-    pub fn load_or_default(explicit: Option<&Path>) -> (Self, Option<PathBuf>) {
+    pub fn require(explicit: Option<&Path>) -> Result<(Self, PathBuf), String> {
         let path = Self::resolve_path(explicit);
-        if path.exists() {
-            match Self::load_from_path(&path) {
-                Ok(cfg) => (cfg, Some(path)),
-                Err(err) => {
-                    eprintln!("[WARN] 配置文件解析失败，回退默认配置: {err}");
-                    (Self::default(), None)
-                }
-            }
-        } else {
-            (Self::default(), None)
-        }
+        let cfg = Self::load_from_path(&path)?;
+        Ok((cfg, path))
     }
 
     pub fn parse_toml(input: &str) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut section = String::new();
 
-        for (idx, raw_line) in input.lines().enumerate() {
+        let mut keys = std::collections::HashSet::new();
+        let mut sections = std::collections::HashSet::new();
+        for (idx, raw_line) in input.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') {
                 section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if !matches!(section.as_str(), "local" | "peer" | "watch")
+                    || !sections.insert(section.clone())
+                {
+                    return Err(format!("第 {} 行配置段未知或重复", idx + 1));
+                }
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
-                return Err(format!("第 {} 行语法无效: {raw_line}", idx + 1));
+                return Err(format!("第 {} 行语法无效", idx + 1));
             };
             let key = k.trim();
+            if !keys.insert(format!("{section}.{key}")) {
+                return Err(format!("第 {} 行字段重复", idx + 1));
+            }
             let val = v.trim();
 
             match (section.as_str(), key) {
@@ -169,10 +170,60 @@ impl Config {
                         }
                     }
                 }
-                _ => {}
+                _ => return Err(format!("第 {} 行未知字段", idx + 1)),
             }
         }
 
+        for key in [
+            "local.hostname",
+            "local.ip",
+            "peer.hostname",
+            "peer.ip",
+            "watch.auto_heal",
+        ] {
+            if !keys.contains(key) {
+                return Err(format!("缺少必要配置 {key}"));
+            }
+        }
+        for name in [&cfg.local.hostname, &cfg.peer.hostname] {
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| !c.is_alphanumeric() && !matches!(c, '-' | '.' | '_'))
+            {
+                return Err("计算机名格式无效".into());
+            }
+        }
+        if !matches!(cfg.local.role.as_str(), "host" | "laptop") {
+            return Err("local.role 必须是 host 或 laptop".into());
+        }
+        for ip in [&cfg.local.ip, &cfg.peer.ip] {
+            let addr = ip
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| "需要有效的 IPv4 地址")?;
+            if addr.is_unspecified()
+                || addr.is_loopback()
+                || addr.is_multicast()
+                || addr.is_broadcast()
+            {
+                return Err("需要单播设备地址".into());
+            }
+        }
+        if cfg.local.ip == cfg.peer.ip
+            || cfg.local.hostname.eq_ignore_ascii_case(&cfg.peer.hostname)
+        {
+            return Err("本机和对端应使用不同的地址与名称".into());
+        }
+        let p = &cfg.peer;
+        if [p.mwb_port, p.mwb_aux_port, p.localsend_port].contains(&0)
+            || p.mwb_port == p.mwb_aux_port
+        {
+            return Err("端口必须非零，且两个 MWB 端口不能相同".into());
+        }
+        let w = &cfg.watch;
+        if w.probe_interval_secs == 0 || w.tcp_timeout_ms == 0 || w.heal_cooldown_secs == 0 {
+            return Err("探测间隔、超时和冷却时间必须为正数".into());
+        }
         Ok(cfg)
     }
 
@@ -253,7 +304,7 @@ fn unquote(val: &str) -> Result<String, String> {
         let inner = &val[1..val.len() - 1];
         Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
     } else {
-        Ok(val.to_string())
+        Err("字符串需使用双引号".into())
     }
 }
 
@@ -263,7 +314,7 @@ fn escape_toml(s: &str) -> String {
 
 fn parse_num<T: std::str::FromStr>(val: &str, name: &str, line: usize) -> Result<T, String> {
     val.parse::<T>()
-        .map_err(|_| format!("第 {line} 行 {name} 数值无效: {val}"))
+        .map_err(|_| format!("第 {line} 行 {name} 数值无效"))
 }
 
 #[cfg(test)]
@@ -305,6 +356,9 @@ mod tests {
             role = "laptop" # inline comment
             hostname = "MY-LAPTOP"
             ip = "192.168.1.88"
+            [peer]
+            hostname = "other"
+            ip = "192.168.1.9"
             [watch]
             auto_heal = false # disabled
         "#;
@@ -320,5 +374,22 @@ mod tests {
         let lines = cfg.mwb_ip_mapping_lines();
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("192.168.1.6"));
+    }
+
+    #[test]
+    fn rejects_partial_duplicate_and_invalid_config() {
+        let valid = include_str!("../desk-bridge.example.toml");
+        assert!(Config::parse_toml(valid).is_ok());
+        for bad in [
+            String::new(),
+            "[peer]".into(),
+            format!("{valid}\nauto_heal = false"),
+            valid.replace("auto_heal", "auto_hael"),
+            valid.replace("15100", "0"),
+            valid.replace("192.168.1.6", "192.168.1.5"),
+            valid.replace("192.168.1.5", "bad"),
+        ] {
+            assert!(Config::parse_toml(&bad).is_err());
+        }
     }
 }

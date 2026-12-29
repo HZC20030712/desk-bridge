@@ -28,40 +28,7 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
-    let explicit_cfg = parse_flag_value(&args[1..], "--config").map(PathBuf::from);
-    let dry_run = args[1..].iter().any(|a| a == "--dry-run");
-    let verbose = args[1..].iter().any(|a| a == "--verbose" || a == "-v");
-
-    let result = match cmd {
-        "init" => cmd_init(explicit_cfg.as_deref()),
-        "doctor" => {
-            let (cfg, path) = Config::load_or_default(explicit_cfg.as_deref());
-            doctor::run_doctor(&cfg, path.as_ref());
-            Ok(())
-        }
-        "harden" => {
-            let (cfg, _) = Config::load_or_default(explicit_cfg.as_deref());
-            harden::run_harden(&cfg)
-        }
-        "cleanup-legacy" => legacy::cleanup_legacy_oti(dry_run),
-        "heal" => {
-            let (cfg, _) = Config::load_or_default(explicit_cfg.as_deref());
-            heal::heal_mwb(&cfg, true)
-        }
-        "watch" => {
-            let (cfg, _) = Config::load_or_default(explicit_cfg.as_deref());
-            watch::run_watch(&cfg, verbose)
-        }
-        "install-autostart" => {
-            let (_, path) = Config::load_or_default(explicit_cfg.as_deref());
-            harden::install_autostart(path.as_deref())
-        }
-        "uninstall-autostart" => harden::uninstall_autostart(),
-        other => Err(format!(
-            "未知子命令 `{other}`。运行 `desk-bridge --help` 查看全部命令。"
-        )),
-    };
-
+    let result = run(cmd, &args[1..]);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -71,16 +38,76 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
-    for i in 0..args.len() {
-        if args[i] == flag {
-            return args.get(i + 1).cloned();
+fn run(cmd: &str, args: &[String]) -> Result<(), String> {
+    let mut explicit_cfg = None;
+    let mut flags = args.iter();
+    let mut dry_run = false;
+    let mut verbose = false;
+    while let Some(arg) = flags.next() {
+        let path = match arg.as_str() {
+            "--config" => flags.next().map(String::as_str).unwrap_or(""),
+            "--dry-run" if cmd == "cleanup-legacy" => {
+                dry_run = true;
+                continue;
+            }
+            "-v" | "--verbose" if cmd == "watch" => {
+                verbose = true;
+                continue;
+            }
+            other => other.strip_prefix("--config=").ok_or("无效参数")?,
+        };
+        if path.trim().is_empty() || path.starts_with('-') || explicit_cfg.is_some() {
+            return Err("请提供唯一有效的配置路径".into());
         }
-        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
-            return Some(rest.to_string());
-        }
+        explicit_cfg = Some(PathBuf::from(path));
     }
-    None
+    let load = || Config::require(explicit_cfg.as_deref());
+    match cmd {
+        "init" => cmd_init(explicit_cfg.as_deref()),
+        "validate" => {
+            load()?;
+            println!("配置校验通过");
+            Ok(())
+        }
+        "snapshot" => {
+            let (cfg, _) = load()?;
+            let service = match heal::query_mwb_service_state() {
+                heal::ServiceState::Running => "running",
+                heal::ServiceState::Stopped => "stopped",
+                heal::ServiceState::NotInstalled => "not_detected",
+                heal::ServiceState::Other(_) => "unknown",
+            };
+            let process = heal::is_mwb_process_running();
+            let reachable = heal::probe_tcp_port(
+                &cfg.peer.ip,
+                cfg.peer.mwb_port,
+                cfg.watch.tcp_timeout_ms.min(3000),
+            );
+            println!(
+                r#"{{"service":"{service}","processRunning":{process},"peerTcp":{reachable}}}"#
+            );
+            Ok(())
+        }
+        "doctor" => {
+            let (cfg, path) = load()?;
+            doctor::run_doctor(&cfg, Some(&path));
+            Ok(())
+        }
+        "harden" => harden::run_harden(&load()?.0),
+        "cleanup-legacy" => {
+            if !dry_run {
+                load()?;
+            }
+            legacy::cleanup_legacy_oti(dry_run)
+        }
+        "heal" => heal::heal_mwb(&load()?.0, true),
+        "watch" => watch::run_watch(&load()?.0, verbose),
+        "install-autostart" => harden::install_autostart(Some(&load()?.1)),
+        "uninstall-autostart" => harden::uninstall_autostart(),
+        other => Err(format!(
+            "未知子命令 `{other}`。运行 `desk-bridge --help` 查看全部命令。"
+        )),
+    }
 }
 
 fn cmd_init(explicit: Option<&std::path::Path>) -> Result<(), String> {
@@ -105,8 +132,13 @@ fn cmd_init(explicit: Option<&std::path::Path>) -> Result<(), String> {
         .map_err(|e| format!("写入 {} 失败: {e}", target.display()))?;
 
     println!("[OK] 已生成本地配置文件: {}", target.display());
-    println!("     已自动探测本机: {} ({})", cfg.local.hostname, cfg.local.ip);
-    println!("     下一步: 请打开该文件将 `[peer]` 的 hostname 与 ip 修改为你笔记本的实际值，然后运行 `desk-bridge doctor`。");
+    println!(
+        "     已自动探测本机: {} ({})",
+        cfg.local.hostname, cfg.local.ip
+    );
+    println!(
+        "     下一步: 请打开该文件将 `[peer]` 的 hostname 与 ip 修改为你笔记本的实际值，然后运行 `desk-bridge doctor`。"
+    );
     Ok(())
 }
 
@@ -143,6 +175,8 @@ desk-bridge {VERSION} — 双 Windows 局域网无感融合控制面与唤醒自
 
 命令:
   init                  自动探测本机局域网信息并生成 desk-bridge.toml
+  validate              仅检查配置，不进行系统操作
+  snapshot              只读输出本机服务和对端端口 JSON，不启动恢复
   doctor                执行 8 维深度体检（旧互拷线冲突/服务/TUN 网卡/火绒/防火墙/网卡省电/对端连通）
   harden                [需管理员] 一键加固（防火墙放行 + 禁网卡节能 + 写入 MWB 静态 IP 映射）
   cleanup-legacy        安全停止旧 OTi MacKMLink 进程并备份移除注册表自启项（支持 --dry-run）

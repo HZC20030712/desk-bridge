@@ -30,5 +30,5 @@ wake_delay_secs = 4
 heal_cooldown_secs = 45
 # TCP 端口探测超时时间（毫秒）
 tcp_timeout_ms = 1200
-# 是否允许在检测到对端在线但服务异常时自动执行自愈
+# 是否允许在本机服务确认停止时自动启动服务（必填）
 auto_heal = true

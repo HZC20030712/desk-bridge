@@ -12,6 +12,8 @@ const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const HWND_MESSAGE: isize = -3;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
@@ -68,6 +70,7 @@ unsafe extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
     fn GetCurrentProcess() -> isize;
     fn CloseHandle(h_object: isize) -> i32;
+    fn GetLastError() -> u32;
     fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
     fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
 }
@@ -99,6 +102,9 @@ unsafe extern "system" {
     fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
     fn DestroyWindow(h_wnd: isize) -> i32;
+    fn UnregisterClassW(lp_class_name: *const u16, h_instance: isize) -> i32;
+    fn RegisterSuspendResumeNotification(recipient: isize, flags: u32) -> isize;
+    fn UnregisterSuspendResumeNotification(handle: isize) -> i32;
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -130,16 +136,35 @@ unsafe extern "system" fn power_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }
 
-/// Spawns a dedicated native Win32 hidden message-only window (`HWND_MESSAGE`)
-/// that listens to `WM_POWERBROADCAST` events with ~0% CPU usage.
+// Dropping the sender also tells watch to fall back to polling on startup failure.
+struct ListenerGuard;
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = POWER_TX.get()
+            && let Ok(mut guard) = lock.lock()
+        {
+            guard.take();
+        }
+    }
+}
+
+/// Single listener for the process. Message-only windows need explicit registration.
 pub fn spawn_power_listener() -> mpsc::Receiver<PowerEvent> {
+    spawn_listener_with_ready(|_| {})
+}
+
+fn spawn_listener_with_ready(
+    ready: impl FnOnce(isize) + Send + 'static,
+) -> mpsc::Receiver<PowerEvent> {
     let (tx, rx) = mpsc::channel();
     let lock = POWER_TX.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(tx);
     }
 
-    std::thread::spawn(|| unsafe {
+    std::thread::spawn(move || unsafe {
+        let _guard = ListenerGuard;
         let h_instance = GetModuleHandleW(ptr::null());
         let class_name = to_wide_null("DeskBridgePowerBroadcastClass");
         let window_name = to_wide_null("DeskBridgePowerBroadcastWindow");
@@ -159,7 +184,10 @@ pub fn spawn_power_listener() -> mpsc::Receiver<PowerEvent> {
             h_icon_sm: 0,
         };
 
-        RegisterClassExW(&wc);
+        let registered_class = RegisterClassExW(&wc) != 0;
+        if !registered_class && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return;
+        }
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -176,19 +204,54 @@ pub fn spawn_power_listener() -> mpsc::Receiver<PowerEvent> {
         );
 
         if hwnd == 0 {
+            if registered_class {
+                UnregisterClassW(class_name.as_ptr(), h_instance);
+            }
+            return;
+        }
+        let notification = RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if notification == 0 {
+            DestroyWindow(hwnd);
+            if registered_class {
+                UnregisterClassW(class_name.as_ptr(), h_instance);
+            }
             return;
         }
 
+        ready(hwnd);
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, hwnd, 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        UnregisterSuspendResumeNotification(notification);
         DestroyWindow(hwnd);
+        if registered_class {
+            UnregisterClassW(class_name.as_ptr(), h_instance);
+        }
     });
 
     rx
+}
+
+#[test]
+fn registers_listener_and_delivers_synthetic_resume() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn PostQuitMessage(exit_code: i32);
+    }
+    let rx = spawn_listener_with_ready(|hwnd| unsafe {
+        SendMessageW(hwnd, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+        PostQuitMessage(0);
+    });
+    let timeout = std::time::Duration::from_secs(5);
+    assert_eq!(rx.recv_timeout(timeout), Ok(PowerEvent::ResumeAutomatic));
+    assert_eq!(
+        rx.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }
 
 /// Native Win32 privilege check using `OpenProcessToken` + `GetTokenInformation(TokenElevation)`
