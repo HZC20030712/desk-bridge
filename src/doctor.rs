@@ -213,26 +213,26 @@ pub fn run_doctor(cfg: &Config, cfg_path: Option<&PathBuf>) {
             match fs::read_to_string(&settings_path) {
                 Ok(content) => {
                     let has_peer_ip = content.contains(&cfg.peer.ip);
-                    let use_service_true = content.contains("\"UseService\"")
-                        && content.contains("\"value\":true")
-                        || content.contains("\"value\": true");
+                    let use_service_true = content.contains("\"UseService\":{\"value\":true}")
+                        || content.contains("\"UseService\": {\"value\": true}");
                     if has_peer_ip {
                         report(
                             Level::Pass,
-                            "7. 无界鼠标配置与静态 IP 映射",
+                            "7. 无界鼠标配置与静态 IP 映射 (Name2IP)",
                             &format!(
-                                "已找到配置文件且包含对端 IP `{}`（UseService 提示: {}）。",
+                                "已找到配置文件且 Name2IP 包含对端 IP `{}`（UseService: {}）。",
                                 cfg.peer.ip,
-                                if use_service_true { "已检测到启用项" } else { "请确认 UI 中已勾选" }
+                                if use_service_true { "已开启" } else { "未开启，请在 PowerToys 中勾选「使用服务」" }
                             ),
                         );
                     } else {
                         report(
                             Level::Warn,
-                            "7. 无界鼠标配置与静态 IP 映射",
+                            "7. 无界鼠标配置与静态 IP 映射 (Name2IP)",
                             &format!(
-                                "MWB 配置文件中尚未包含对端静态 IP `{}`。\n建议: 运行 `desk-bridge harden` 自动写入 `IPMapping`。",
-                                cfg.peer.ip
+                                "MWB 配置文件的 Name2IP 中尚未包含对端静态 IP `{}`（UseService: {}）。\n建议: 运行 `desk-bridge harden` 自动写入 `Name2IP`。",
+                                cfg.peer.ip,
+                                if use_service_true { "已开启" } else { "未开启" }
                             ),
                         );
                     }

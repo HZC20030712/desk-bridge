@@ -115,10 +115,10 @@ $json = Get-Content -Path $p -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($null -eq $json.properties) {{
     throw 'settings.json 缺少 properties 字段'
 }}
-if ($null -eq $json.properties.IPMapping) {{
-    $json.properties | Add-Member -NotePropertyName 'IPMapping' -NotePropertyValue ([PSCustomObject]@{{ value = '{escaped_mapping}' }})
+if ($null -eq $json.properties.Name2IP) {{
+    $json.properties | Add-Member -NotePropertyName 'Name2IP' -NotePropertyValue ([PSCustomObject]@{{ value = '{escaped_mapping}' }})
 }} else {{
-    $json.properties.IPMapping.value = '{escaped_mapping}'
+    $json.properties.Name2IP.value = '{escaped_mapping}'
 }}
 $json | ConvertTo-Json -Depth 10 | Set-Content -Path $p -Encoding UTF8
 Write-Output 'PATCHED'
