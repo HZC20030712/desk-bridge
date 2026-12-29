@@ -4,6 +4,7 @@
 # Local machine-specific configuration (contains your local IPs / hostnames)
 desk-bridge.toml
 *.local.toml
+/dist-laptop/
 
 # Logs and runtime state
 *.log
