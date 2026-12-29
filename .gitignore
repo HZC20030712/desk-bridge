@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+
+# Local machine-specific configuration (contains your local IPs / hostnames)
+desk-bridge.toml
+*.local.toml
+
+# Logs and runtime state
+*.log
+/logs/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

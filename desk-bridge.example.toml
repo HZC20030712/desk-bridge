@@ -1,0 +1,34 @@
+# desk-bridge 配置文件示例
+# 复制为 desk-bridge.toml（或运行 `desk-bridge init` 自动生成）并按两台机器的实际信息填写
+
+[local]
+# 本机角色: "host"（主机）或 "laptop"（笔记本）
+role = "host"
+# 本机计算机名（运行 `hostname` 查看）
+hostname = "HZC"
+# 本机在局域网中的静态 IP
+ip = "192.168.1.5"
+
+[peer]
+# 对端计算机名
+hostname = "LAPTOP-WIN"
+# 对端在路由器绑定的静态局域网 IP
+ip = "192.168.1.6"
+# PowerToys 无界鼠标默认通信端口（通常保持 15100 即可）
+mwb_port = 15100
+# 可选辅助端口
+mwb_aux_port = 15101
+# LocalSend 大文件传输端口
+localsend_port = 53317
+
+[watch]
+# 周期健康探测间隔（秒）
+probe_interval_secs = 30
+# 系统从睡眠/休眠唤醒后，等待 Wi-Fi 重连的缓冲时间（秒）
+wake_delay_secs = 4
+# 两次自动自愈之间的最短冷却时间（秒），防止异常时频繁重启
+heal_cooldown_secs = 45
+# TCP 端口探测超时时间（毫秒）
+tcp_timeout_ms = 1200
+# 是否允许在检测到对端在线但服务异常时自动执行自愈
+auto_heal = true
